@@ -17,7 +17,7 @@ reasoningThinking: false, // Show thinking bar
   currentChatId: null,
   chatList: []
 };
-
+import { submitFeedback } from '../backend/firebase.js';
 import { PLAN_LIMITS } from '../backend/planLimits.js';
 import { saveUserSettings, loadUserSettings } from '../backend/firebase.js';
 import { 
@@ -40,7 +40,36 @@ import {
 } from "../backend/firebase.js";
 
 import { checkAndUpdateUsage } from '../backend/planUsage.js';
+import { messaging} from '../backend/firebase.js';
 
+const VAPID_PUBLIC_KEY = 'BPpogVifRNIEOqgN3z4T3kqG_JUbS2-Ui9TiJDu84VtzvabIC2XI_XQHy0Yh3BueZ-LnSINZ9wEDT5Bdm0LvqyI';
+
+async function requestPushPermissionAndSaveToken() {
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      alert('Push notifications permission denied.');
+      return;
+    }
+    const token = await messaging.getToken({ vapidKey: VAPID_PUBLIC_KEY });
+    const settings = await loadUserSettings();
+    await saveUserSettings({ ...settings, pushToken: token, pushNotifications: true });
+    alert('Push notifications enabled!');
+  } catch (err) {
+    alert('Failed to enable push notifications: ' + err.message);
+  }
+}
+
+
+
+// Attach to settings modal toggle
+document.addEventListener('change', async (e) => {
+  if (e.target && e.target.id === 'settingsPushNotif') {
+    if (e.target.checked) {
+      await requestPushPermissionAndSaveToken();
+    }
+  }
+});
 firebaseInitPromise.then(() => {
   if (!getCurrentUserId()) {
     window.location.href = "../Login/login.html";
@@ -597,18 +626,14 @@ async function fetchAIResponse(payload) {
     const messageElement = document.querySelector(`[data-message-id="${aiMessageId}"]`);
     const container = messageElement?.querySelector('.ai-text');
     if (!container) throw new Error('Could not find message container');
-
-    // Remove inline loader spinner as soon as stream starts
-    const loader = container.querySelector('.inline-loader');
-    if (loader) loader.remove();
-
-    // Show event loader if in event mode
-    if (isEventModeLocal) showEventLoader(container);
-
-    // Show funny image loader if image is attached and not in event mode
     let imageLoaderInterval = null;
     let isImage = attachments.files && attachments.files.some(f => f.isImage);
-    if (isImage && !isEventModeLocal) {
+
+    if (isEventModeLocal) {
+      // Always show event loader if event mode is on (even if image is present)
+      showEventLoader(container);
+    } else if (isImage) {
+      // Only show image loader if image is present and NOT event mode
       let idx = Math.floor(Math.random() * imageLoadingPhrases.length);
       container.innerHTML = `
         <div class="ai-image-loader" style="display:flex;align-items:center;gap:10px;">
@@ -622,6 +647,11 @@ async function fetchAIResponse(payload) {
         if (textEl) textEl.textContent = imageLoadingPhrases[idx];
       }, 2000);
     }
+    // Remove inline loader spinner as soon as stream starts
+    const loader = container.querySelector('.inline-loader');
+    if (loader) loader.remove();
+
+    
 
     // --- Use the payload directly (no duplicated payload creation here) ---
     // Start streaming or not based on image presence OR event mode (backend decides)
@@ -641,7 +671,8 @@ async function fetchAIResponse(payload) {
     let streamStarted = false;
 
     // If image: accumulate all, then show at once
-    if (isImageResponse) {
+     // If image is present (non-streaming), accumulate all and show at once
+    if (isImage) {
       let fullData = '';
       while (true) {
         const { value, done } = await reader.read();
@@ -663,7 +694,32 @@ async function fetchAIResponse(payload) {
         }
       }
       if (imageLoaderInterval) clearInterval(imageLoaderInterval);
-      container.innerHTML = md.render(fullData);
+      if (isEventModeLocal) {
+        // Hide event loader and render event card
+        hideEventLoader();
+        container.innerHTML = '';
+        try {
+          const jsonData = JSON.parse(fullData);
+          const templateContainer = document.createElement('div');
+          templateContainer.className = 'event-template-container';
+          templateContainer.style.cssText = 'width: 100%; max-width: 800px; margin: 1rem auto;';
+          if (jsonData.type === 'single' && jsonData.event) {
+            templateContainer.innerHTML = createSingleEventCard(jsonData.event);
+          } else if (jsonData.type === 'plan' && Array.isArray(jsonData.events)) {
+            templateContainer.innerHTML = createEventPlanCard(jsonData.events);
+            requestAnimationFrame(() => {
+              initEventExpansion(templateContainer);
+            });
+          }
+          container.appendChild(templateContainer);
+        } catch (err) {
+          // Fallback: render as markdown
+          container.innerHTML = md.render(fullData);
+        }
+      } else {
+        // Not event mode: render as markdown
+        container.innerHTML = md.render(fullData);
+      }
       accumulated = fullData;
       scrollToBottom();
     } else {
@@ -1494,26 +1550,34 @@ function createSVG(pathData, className = '') {
 function initializeTheme() {
   const savedTheme = localStorage.getItem('theme');
   const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  
+
   if (savedTheme === 'dark' || (!savedTheme && prefersDark)) {
     state.isDark = true;
     document.documentElement.classList.add('dark');
+    document.documentElement.classList.remove('light');
+  } else {
+    state.isDark = false;
+    document.documentElement.classList.remove('dark');
+    document.documentElement.classList.add('light');
   }
   updateThemeButton();
 }
 
 function toggleTheme() {
   state.isDark = !state.isDark;
-  
+
   if (state.isDark) {
     document.documentElement.classList.add('dark');
+    document.documentElement.classList.remove('light');
     localStorage.setItem('theme', 'dark');
   } else {
     document.documentElement.classList.remove('dark');
+    document.documentElement.classList.add('light');
     localStorage.setItem('theme', 'light');
   }
-  
+
   updateThemeButton();
+  renderNavSidebarContent(); // <--- Add this line
 }
 
 function onThemeChange() {
@@ -2146,7 +2210,53 @@ function handleQuickAction(prompt) {
   }, 100);
 }
 
-
+// Add at the top of both files (once)
+if (!document.getElementById('feedback-dropdown-style')) {
+  const style = document.createElement('style');
+  style.id = 'feedback-dropdown-style';
+  style.textContent = `
+.sidebar-feedback-select,
+#sidebarFeedbackType {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  padding: 8px 36px 8px 12px;
+  border-radius: 7px;
+  border: 1px solid #64748b;
+  font-weight: 600;
+  font-size: 15px;
+  color: #fff;
+  background: linear-gradient(90deg, #2563eb 0%, #a855f7 100%);
+  transition: border 0.2s, box-shadow 0.2s;
+  outline: none;
+  box-shadow: 0 2px 8px 0 rgba(30,41,59,0.08);
+  cursor: pointer;
+  position: relative;
+}
+.sidebar-feedback-select:focus,
+#sidebarFeedbackType:focus {
+  border: 1.5px solid #7dd3fc;
+  box-shadow: 0 0 0 2px #a5b4fc44;
+}
+.sidebar-feedback-select option,
+#sidebarFeedbackType option {
+  color: #fff;
+  background: #2563eb;
+}
+.sidebar-feedback-select option[value="bug"],
+#sidebarFeedbackType option[value="bug"] {
+  background: #ef4444;
+}
+.sidebar-feedback-select option[value="feedback"],
+#sidebarFeedbackType option[value="feedback"] {
+  background: #2563eb;
+}
+.sidebar-feedback-select option[value="feature"],
+#sidebarFeedbackType option[value="feature"] {
+  background: #a855f7;
+} `;
+  document.head.appendChild(style);
+}
 
 // --- Sidebar State ---
 let sidebarOpen = false; // Always false on load (collapsed)
@@ -2305,17 +2415,22 @@ function renderNavSidebarContent() {
 
   // Navigation items
 const navigationItems = [
-  { name: 'Calendar', path: '/frontend/Calendar/Calendar.html', icon: 'calendar' },
-  { name: 'Just Chat', path: '/frontend/Just_Chat/Just_Chat.html', icon: 'message-circle' },
-  { name: 'Responses', path: '/frontend/responses_centre/Responses.html', icon: 'responses' },
-  { name: 'Doc Live', path: '/frontend/DocLive/documentHub.html', icon: 'doclive' },
+  { name: 'Calendar', path: '/Calendar/Calendar.html', icon: 'calendar' },
+  { name: 'Just Chat', path: '/Just_Chat/Just_Chat.html', icon: 'message-circle' },
+  { name: 'Responses', path: '/responses_centre/Responses.html', icon: 'responses' },
+  { name: 'Doc Live', path: '/DocLive/documentHub.html', icon: 'doclive' },
   { name: 'Help', path: '/frontend/help', icon: 'help' },
   { name: 'Feedback', path: '#', icon: 'message-square' }
 ];
 
   // Build navigation HTML
   let html = `
-    <div style="display:flex;flex-direction:column;height:100vh;min-height:100vh;max-height:100vh;width:100%;box-sizing:border-box;background:rgba(30,41,59,0.95);backdrop-filter:blur(8px);border-right:1px solid rgba(71,85,105,0.5);position:relative;">
+    <div style="display:flex;flex-direction:column;height:100vh;min-height:100vh;max-height:100vh;width:100%;box-sizing:border-box;
+    background: var(--sidebar-bg-dark);
+    border-right: 1px solid var(--sidebar-border-dark);
+    color: var(--sidebar-text-dark);
+    transition: background 0.2s, color 0.2s, border 0.2s;
+    position:relative;">
       <button id="navSidebarCloseBtn" style="position:absolute;top:18px;right:18px;z-index:10;background:none;border:none;color:#fff;font-size:22px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;">
         <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <line x1="18" y1="6" x2="6" y2="18"/>
@@ -2414,11 +2529,11 @@ loadUserSettings().then(settings => {
     container.innerHTML = `
       <div style="background:#1e293b;border:1px solid rgba(59,130,246,0.3);border-radius:12px;padding:16px;margin-top:8px;margin-bottom:8px;display:flex;flex-direction:column;gap:12px;animation:fadeIn 0.2s;">
         <label style="color:white;font-weight:500;font-size:14px;">Type</label>
-        <select id="sidebarFeedbackType" style="padding:8px;border-radius:6px;border:1px solid #64748b;background:#ef4444;color:#fff;font-weight:600;">
-          <option value="bug" style="background:#ef4444;color:#fff;">Report Bug</option>
-          <option value="feedback" style="background:#2563eb;color:#fff;">General Feedback</option>
-          <option value="feature" style="background:#a855f7;color:#fff;">Suggest Feature</option>
-        </select>
+        <select id="sidebarFeedbackType" class="sidebar-feedback-select">
+  <option value="bug">Report Bug</option>
+  <option value="feedback">General Feedback</option>
+  <option value="feature">Suggest Feature</option>
+</select>
         <label style="color:white;font-weight:500;font-size:14px;">Message</label>
         <textarea id="sidebarFeedbackText" rows="3" style="padding:8px;border-radius:6px;border:1px solid #64748b;background:#1e293b;color:white;resize:vertical;"></textarea>
         <button id="sidebarFeedbackSend" style="background:rgb(37 99 235);color:white;border:none;border-radius:8px;padding:10px;font-weight:600;cursor:pointer;margin-top:4px;">
@@ -2436,22 +2551,35 @@ loadUserSettings().then(settings => {
     }
     select.addEventListener('change', updateSelectBg);
     updateSelectBg();
-    document.getElementById('sidebarFeedbackSend').onclick = () => {
-      const type = select.value;
-      const text = document.getElementById('sidebarFeedbackText').value.trim();
-      const msgDiv = document.getElementById('sidebarFeedbackMsg');
-      if (!text) {
-        msgDiv.style.display = 'block';
-        msgDiv.style.color = 'rgb(239 68 68)';
-        msgDiv.textContent = 'Please enter your feedback.';
-        return;
-      }
-      msgDiv.style.display = 'block';
-      msgDiv.style.color = 'rgb(34 197 94)';
-      msgDiv.textContent = 'Thank you for your feedback!';
-      document.getElementById('sidebarFeedbackText').value = '';
-      setTimeout(() => { msgDiv.style.display = 'none'; }, 2000);
-    };
+    document.getElementById('sidebarFeedbackSend').onclick = async () => {
+  const type = document.getElementById('sidebarFeedbackType').value;
+  const text = document.getElementById('sidebarFeedbackText').value.trim();
+  const msgDiv = document.getElementById('sidebarFeedbackMsg');
+  if (!text) {
+    msgDiv.style.display = 'block';
+    msgDiv.style.color = 'rgb(239 68 68)';
+    msgDiv.textContent = 'Please enter your feedback.';
+    return;
+  }
+  try {
+    await submitFeedback({
+      type,
+      title: type.charAt(0).toUpperCase() + type.slice(1),
+      body: text
+    });
+    msgDiv.style.display = 'block';
+    msgDiv.style.color = 'rgb(34 197 94)';
+    msgDiv.textContent = 'Thank you for your feedback!';
+    document.getElementById('sidebarFeedbackText').value = '';
+    setTimeout(() => {
+      msgDiv.style.display = 'none';
+    }, 2000);
+  } catch (err) {
+    msgDiv.style.display = 'block';
+    msgDiv.style.color = 'rgb(239 68 68)';
+    msgDiv.textContent = 'Failed to send feedback.';
+  }
+};
     // Scroll to feedback form if needed
     setTimeout(() => {
       container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -2711,31 +2839,22 @@ const usageHtml = keys
 modalContent.querySelector('#settingsForm').onsubmit = async (e) => {
   e.preventDefault();
   const prevSettings = await loadUserSettings();
+
   const name = modalContent.querySelector('#settingsName').value.trim();
   const emailNotifications = modalContent.querySelector('#settingsEmailNotif').checked;
   const pushNotifications = modalContent.querySelector('#settingsPushNotif').checked;
   const smsNotifications = modalContent.querySelector('#settingsSMSNotif').checked;
-
-  // Update email in Firebase Auth if changed
-  if (window.auth && window.auth.currentUser && email && email !== prevSettings.email) {
-    try {
-      await window.auth.currentUser.updateEmail(email);
-    } catch (err) {
-      showToast('Failed to update email in authentication: ' + err.message, 'error');
-      return;
-    }
-  }
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone; // Get current timezone
 
   await saveUserSettings({
-  ...prevSettings,
-  name,
-  emailNotifications,
-  pushNotifications,
-  smsNotifications,
-  plan: prevSettings.plan, // preserve plan
-  timezone: prevSettings.timezone, // preserve timezone
-  tutorialSeen: prevSettings.tutorialSeen // preserve tutorial seen
-});
+    ...prevSettings,
+    name,
+    emailNotifications,
+    pushNotifications,
+    smsNotifications,
+    timezone // Only update timezone if changed
+    // Do NOT update usage or tutorialSeen here
+  });
   hideSettingsModal();
 }
 
